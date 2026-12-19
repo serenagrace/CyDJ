@@ -1,5 +1,7 @@
 """Discord slash commands for playing YouTube audio in voice calls."""
 
+import asyncio
+
 import discord
 from cynthia.utils.auth import require_command_allowed
 from discord import app_commands
@@ -15,6 +17,7 @@ from cydj.player import (
     is_url,
     load_link,
     load_playlist,
+    validate_track,
 )
 
 QUEUE_PAGE = 10
@@ -57,6 +60,7 @@ async def enqueue(interaction: discord.Interaction, query: str):
         return
     pin = None if is_url(query) else manager.pins.match(interaction.guild_id, query)
     track = await find_track(query, interaction.user.display_name, pin)
+    await validate_track(track)
     await manager.connect(interaction.guild, channel)
     player = manager.player(interaction.guild)
     position = player.add(track, interaction.channel)
@@ -74,6 +78,7 @@ async def enqueue(interaction: discord.Interaction, query: str):
 async def enqueue_playlist(interaction, manager, channel, url: str):
     """Queue every playable song in a playlist or album link."""
     name, tracks = await load_playlist(url, interaction.user.display_name)
+    await asyncio.gather(*(validate_track(track) for track in tracks))
     await manager.connect(interaction.guild, channel)
     player = manager.player(interaction.guild)
     added = 0

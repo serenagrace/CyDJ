@@ -5,7 +5,9 @@ import json
 import logging
 import math
 import re
+import urllib.error
 import urllib.parse
+import urllib.request
 from collections import deque
 from dataclasses import dataclass
 
@@ -435,6 +437,32 @@ def _extract_stream(url: str) -> str:
     if not stream:
         raise MusicError("No audio stream found.")
     return stream
+
+
+def _validate_stream(track: Track) -> None:
+    """Check the current audio URL without downloading the song."""
+    try:
+        stream = _extract_stream(track.url)
+        request = urllib.request.Request(stream, headers={"Range": "bytes=0-0"})
+        with urllib.request.urlopen(request, timeout=15) as response:
+            if not response.read(1):
+                raise MusicError(
+                    f"Couldn't queue **{_clean(track.title)}**: empty audio response."
+                )
+    except urllib.error.HTTPError as error:
+        reason = " Forbidden" if error.code == 403 else ""
+        raise MusicError(
+            f"Couldn't queue **{_clean(track.title)}**: HTTP {error.code}{reason}."
+        ) from error
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        raise MusicError(
+            f"Couldn't queue **{_clean(track.title)}**: audio stream is unreachable."
+        ) from error
+
+
+async def validate_track(track: Track) -> None:
+    """Reject unavailable songs before joining voice or changing the queue."""
+    await asyncio.to_thread(_validate_stream, track)
 
 
 class GuildPlayer:

@@ -1,4 +1,7 @@
 import asyncio
+import io
+import urllib.error
+import urllib.request
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -545,3 +548,109 @@ def test_load_playlist_without_songs_errors(monkeypatch):
 
     with pytest.raises(MusicError, match="no playable songs"):
         asyncio.run(music.load_playlist("https://x/playlist?list=PL1", "ann"))
+
+
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        (urllib.error.HTTPError("https://stream", 403, "Forbidden", {}, None), "403"),
+        (urllib.error.HTTPError("https://stream", 404, "Not Found", {}, None), "404"),
+        (urllib.error.URLError("private connection detail"), "unreachable"),
+        (TimeoutError(), "unreachable"),
+        (None, None),
+    ],
+)
+@pytest.mark.parametrize("connected", [False, True])
+def test_enqueue_checks_stream_before_changing_player(
+    monkeypatch, failure, expected, connected
+):
+    async def run():
+        player, voice = make_player(monkeypatch)
+        voice.playing = "existing audio" if connected else None
+        current = (
+            Track("Existing", "https://existing", 60, "ann") if connected else None
+        )
+        player.current = current
+        if not connected:
+            player.guild.voice_client = None
+        idle_since = player.idle_since
+        track = Track("Rejected", "https://watch", 60, "bob")
+        monkeypatch.setattr(music_app, "find_track", AsyncMock(return_value=track))
+        monkeypatch.setattr(music, "_extract_stream", lambda url: "https://stream")
+
+        def unavailable(*args, **kwargs):
+            if failure is None:
+                return io.BytesIO(b"audio")
+            raise failure
+
+        monkeypatch.setattr(music.urllib.request, "urlopen", unavailable)
+        manager = SimpleNamespace(
+            user_channel=lambda event: voice.channel,
+            connect=AsyncMock(),
+            player=lambda guild: player,
+        )
+        monkeypatch.setattr(music_app, "get_manager", lambda client: manager)
+        event = SimpleNamespace(
+            client=None,
+            guild=player.guild,
+            user=SimpleNamespace(display_name="bob"),
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+            channel=None,
+        )
+        if failure is None:
+            await music_app.enqueue(event, track.url)
+            assert list(player.queue) == [track]
+            manager.connect.assert_awaited_once()
+            event.followup.send.assert_awaited_once()
+        else:
+            with pytest.raises(MusicError, match=expected):
+                await music_app.enqueue(event, track.url)
+            assert not player.queue
+            manager.connect.assert_not_awaited()
+            event.followup.send.assert_not_awaited()
+        assert player.current is current
+        assert voice.playing == ("existing audio" if connected else None)
+        assert player.idle_since == idle_since
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("audio", [b"audio", b""])
+def test_validate_track_reads_only_a_sample(monkeypatch, audio):
+    track = song("Sample")
+    monkeypatch.setattr(music, "_extract_stream", lambda url: "https://stream")
+
+    def open_stream(request, timeout):
+        assert request.full_url == "https://stream"
+        assert request.get_header("Range") == "bytes=0-0"
+        assert timeout == 15
+        return io.BytesIO(audio)
+
+    monkeypatch.setattr(urllib.request, "urlopen", open_stream)
+    if audio:
+        asyncio.run(music.validate_track(track))
+    else:
+        with pytest.raises(MusicError, match="empty audio response"):
+            asyncio.run(music.validate_track(track))
+
+
+def test_playlist_validation_failure_does_not_join_or_change_queue(monkeypatch):
+    manager = SimpleNamespace(connect=AsyncMock(), player=AsyncMock())
+    tracks = [song("Available"), song("Forbidden")]
+    monkeypatch.setattr(
+        music_app, "load_playlist", AsyncMock(return_value=("Mix", tracks))
+    )
+
+    async def validate(track):
+        if track is tracks[1]:
+            raise MusicError("HTTP 403 Forbidden")
+
+    monkeypatch.setattr(music_app, "validate_track", validate)
+    event = SimpleNamespace(user=SimpleNamespace(display_name="ann"), guild=None)
+    with pytest.raises(MusicError, match="403"):
+        asyncio.run(
+            music_app.enqueue_playlist(event, manager, None, "https://playlist")
+        )
+    manager.connect.assert_not_awaited()
+    manager.player.assert_not_called()
